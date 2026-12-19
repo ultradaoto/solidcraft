@@ -1558,6 +1558,9 @@ pub struct Assembly {
     pub links: Vec<MotionLink>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contact_sets: Vec<crate::motion::ContactSet>,
+    /// Pairs of parts that touch or overlap by design (#32248).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intended_contacts: Vec<crate::motion::IntendedContact>,
     /// Contact sets take effect.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub contact_enabled: bool,
@@ -1702,6 +1705,7 @@ impl Assembly {
             && self.origins.is_empty()
             && self.links.is_empty()
             && self.contact_sets.is_empty()
+            && self.intended_contacts.is_empty()
             && !self.contact_enabled
             && !self.contact_all
             && self.studies.is_empty()
@@ -3766,9 +3770,6 @@ fn close_group(
 }
 
 /// `close_group` moving the values `vars` (and the held ones), at the loops' size `scale`.
-/// When closing from the current joint values fails with no held value moving (for example after
-/// visiting a dead-centre pose whose Jacobian vanishes, #33421), retry from a defined rest start
-/// before reporting a conflict.
 fn close_group_by(
     tree: &Tree,
     closing: &[u64],
@@ -3781,87 +3782,14 @@ fn close_group_by(
     vars: Vec<(u64, usize)>,
 ) -> Option<BTreeMap<(u64, usize), f64>> {
     let bounds = limit_bounds(tree, &vars);
-    let stored: Vec<f64> = vars.iter().map(|(id, i)| vals.get(id).and_then(|q| q.get(*i)).copied().unwrap_or(0.0)).collect();
-    if let Some(moved) = close_group_from(tree, closing, around, moves, asm, work, vals, scale, &vars, &bounds, &stored, false) {
-        return Some(moved);
-    }
-    if !moves.is_empty() || !work.left() {
-        return None;
-    }
-    let base_start: Vec<f64> = vars
-        .iter()
-        .zip(stored.iter().zip(&bounds))
-        .map(|((id, i), (&cur, &(lo, hi)))| {
-            let j = tree.joints.get(id);
-            let fallback = if j.is_some_and(|j| j.kind.is_relation()) { cur } else { 0.0 };
-            j.and_then(|j| j.captured.as_ref().or(j.base_values.as_ref()).and_then(|v| v.get(*i)).copied()).unwrap_or(fallback).max(lo).min(hi)
-        })
-        .collect();
-    let zero_start: Vec<f64> = vars
-        .iter()
-        .zip(stored.iter().zip(&bounds))
-        .map(|((id, _), (&cur, &(lo, hi)))| {
-            let v = if tree.joints.get(id).is_some_and(|j| j.kind.is_relation()) { cur } else { 0.0 };
-            v.max(lo).min(hi)
-        })
-        .collect();
-    let mid_start: Vec<f64> =
-        base_start.iter().zip(&bounds).map(|(&b, &(lo, hi))| if lo.is_finite() && hi.is_finite() { 0.5 * (lo + hi) } else { b }).collect();
-    let mut candidates: Vec<Vec<f64>> = Vec::with_capacity(5);
-    let mut push_unique = |cand: Vec<f64>| {
-        if cand != stored && !candidates.contains(&cand) {
-            candidates.push(cand);
-        }
-    };
-    push_unique(base_start.clone());
-    push_unique(zero_start);
-    push_unique(mid_start.clone());
-    for sign in [1.0_f64, -1.0_f64] {
-        let nudged: Vec<f64> = vars
-            .iter()
-            .zip(mid_start.iter().zip(&bounds))
-            .enumerate()
-            .map(|(k, ((id, i), (&b, &(lo, hi))))| {
-                let delta = if tree.joints.get(id).is_some_and(|j| j.kind.is_angle(*i)) { 0.25 } else { 0.05 * scale };
-                let w = 0.5 + (k as f64 * 0.618_034).fract();
-                (b + sign * delta * w).max(lo).min(hi)
-            })
-            .collect();
-        push_unique(nudged);
-    }
-    for cand in candidates {
-        if !work.left() {
-            break;
-        }
-        if let Some(moved) = close_group_from(tree, closing, around, moves, asm, work, vals, scale, &vars, &bounds, &cand, true) {
-            return Some(moved);
-        }
-    }
-    None
-}
-
-#[allow(clippy::too_many_arguments)]
-fn close_group_from(
-    tree: &Tree,
-    closing: &[u64],
-    around: &BTreeSet<u64>,
-    moves: &[(u64, usize, f64, f64)],
-    asm: &Assembly,
-    work: &LoopWork,
-    vals: &mut Values,
-    scale: f64,
-    vars: &[(u64, usize)],
-    bounds: &[(f64, f64)],
-    stored: &[f64],
-    restarted: bool,
-) -> Option<BTreeMap<(u64, usize), f64>> {
     // Closer than the conflict check needs: 1e-7 mm, and turns of 1e-10 rad across the loop.
     let tol = (1e-10 * scale).min(1e-7);
+    let stored: Vec<f64> = vars.iter().map(|(id, i)| vals.get(id).and_then(|q| q.get(*i)).copied().unwrap_or(0.0)).collect();
     // A ball joint moves by a turn from where it starts, as in a reach (`BallTurn`), not by its
     // angles: at pitch 0, where a ball made as built starts, they can't tilt it about its x, and a
     // loop that needs that tilt can't move (#14852).
-    let balls = reach::ball_turns(tree, vars, stored, bounds);
-    let (mut x0, mut free) = (stored.to_vec(), bounds.to_vec());
+    let balls = reach::ball_turns(tree, &vars, &stored, &bounds);
+    let (mut x0, mut free) = (stored, bounds.clone());
     for k in balls.iter().flat_map(|b| b.at..b.at + 3) {
         if let (Some(x), Some(b)) = (x0.get_mut(k), free.get_mut(k)) {
             (*x, *b) = (0.0, (f64::NEG_INFINITY, f64::INFINITY));
@@ -3884,7 +3812,7 @@ fn close_group_from(
                 *slot = from + (to - from) * t;
             }
         }
-        for ((id, i), (v, (lo, hi))) in vars.iter().zip(values(x).iter().zip(bounds)) {
+        for ((id, i), (v, (lo, hi))) in vars.iter().zip(values(x).iter().zip(&bounds)) {
             if let Some(slot) = into.get_mut(id).and_then(|q| q.get_mut(*i)) {
                 *slot = v.max(*lo).min(*hi);
             }
@@ -3940,55 +3868,47 @@ fn close_group_from(
     };
     // Already closed, with no held value moving. (A moving one is followed all the way: a
     // rocker driven a full turn ends where it started, but can't get there.)
-    let mut x = x0;
-    if !(moves.is_empty() && gaps(&x, 1.0).is_some_and(|r| largest(&r) <= tol)) {
-        // A loop open at the start closes first. One that comes only to within the conflict check
-        // (`close_within`) moves on as closed as it is; with nothing held moving, one that started
-        // that close is left as it is.
-        let start = largest(&gaps(&x, 0.0)?);
-        let loose = loose_gap(scale);
-        let tol = match close_within(&mut |x| gaps(x, 0.0), &mut x, &free, tol, loose)? {
-            t if t > tol && moves.is_empty() && start <= t => {
-                if !restarted {
-                    return Some(BTreeMap::new());
-                }
-                t
-            }
-            t => t,
-        };
-        let (mut t, mut dt) = (if moves.is_empty() { 1.0 } else { 0.0 }, first);
-        let mut at = effective(&x, t);
-        while t < 1.0 {
-            if dt < first * 1e-4 {
-                return None;
-            }
-            let t1 = (t + dt).min(1.0);
-            let mut trial = x.clone();
-            // Each step as closed as the start, or within the conflict check where the loop's gap
-            // grows as it moves (axes a hair out of parallel, #6211).
-            if close_within(&mut |x| gaps(x, t1), &mut trial, &free, tol, loose).is_some() {
-                // A step that moved some loop value too far (through a link and a limit, or close to
-                // a dead point) is taken again in halves.
-                let next = effective(&trial, t1);
-                if stride(&at, &next) > 2.0 {
-                    dt *= 0.5;
-                    continue;
-                }
-                (x, t, dt, at) = (trial, t1, (dt * 2.0).min(first), next);
-            } else if !work.left() {
-                return None;
-            } else {
-                dt *= 0.5;
-            }
-        }
-        if largest(&gaps(&x, 1.0)?) > tol.max(loose) {
-            return None;
-        }
-    } else if !restarted {
+    if moves.is_empty() && gaps(&x0, 1.0).is_some_and(|r| largest(&r) <= tol) {
         return Some(BTreeMap::new());
     }
-    drop(gaps);
-    place(&mut placing, &x, 1.0);
+    // A loop open at the start closes first. One that comes only to within the conflict check
+    // (`close_within`) moves on as closed as it is; with nothing held moving, one that started
+    // that close is left as it is.
+    let mut x = x0;
+    let start = largest(&gaps(&x, 0.0)?);
+    let loose = loose_gap(scale);
+    let tol = match close_within(&mut |x| gaps(x, 0.0), &mut x, &free, tol, loose)? {
+        t if t > tol && moves.is_empty() && start <= t => return Some(BTreeMap::new()),
+        t => t,
+    };
+    let (mut t, mut dt) = (if moves.is_empty() { 1.0 } else { 0.0 }, first);
+    let mut at = effective(&x, t);
+    while t < 1.0 {
+        if dt < first * 1e-4 {
+            return None;
+        }
+        let t1 = (t + dt).min(1.0);
+        let mut trial = x.clone();
+        // Each step as closed as the start, or within the conflict check where the loop's gap
+        // grows as it moves (axes a hair out of parallel, #6211).
+        if close_within(&mut |x| gaps(x, t1), &mut trial, &free, tol, loose).is_some() {
+            // A step that moved some loop value too far (through a link and a limit, or close to
+            // a dead point) is taken again in halves.
+            let next = effective(&trial, t1);
+            if stride(&at, &next) > 2.0 {
+                dt *= 0.5;
+                continue;
+            }
+            (x, t, dt, at) = (trial, t1, (dt * 2.0).min(first), next);
+        } else if !work.left() {
+            return None;
+        } else {
+            dt *= 0.5;
+        }
+    }
+    if largest(&gaps(&x, 1.0)?) > tol.max(loose) {
+        return None;
+    }
     // The values that changed from what is stored.
     let moved = vars
         .iter()
@@ -5629,9 +5549,35 @@ pub fn keep_in_place_params(
     let got_tb = through(&check, &(fa, fb), &check.values, true, &ta).ok_or_else(|| format!("{}: its frames are singular", j.name))?;
     let (dt, da) = mismatch(&got_tb, &tb);
     if dt > CONFLICT_MM || da > CONFLICT_RAD {
-        return Err(format!("{}: the new origins and limits cannot hold the parts in place (off by {dt:.4} mm and {:.3}°)", j.name, da.to_degrees()));
+        return Err(format!("{}: the new origins and limits cannot hold the parts in place ({})", j.name, keep_in_place_gap(dt, da)));
     }
     Ok(KeepInPlace { flip, offset_xy, offset, angle, values: check.values })
+}
+
+/// How far keep_in_place would leave a part (`dt` mm, `da` rad), each against its limit. The
+/// limits are a ten-thousandth of a millimetre and a microradian, so fixed decimals would print
+/// a refused gap as zero (a few microradians is a few thousandths of a degree).
+fn keep_in_place_gap(dt: f64, da: f64) -> String {
+    let small = |x: f64, limit: f64| {
+        if x == 0.0 {
+            return "0".to_string();
+        }
+        let p = (2..=17).find(|&p| x <= limit || format!("{x:.p$e}").parse::<f64>().is_ok_and(|shown| shown > limit)).unwrap_or(17);
+        format!("{x:.p$e}")
+    };
+    let deg = |x: f64| if x == 0.0 { "0".to_string() } else { format!("{x:.2e}") };
+    let against = |gap: f64, limit: f64, unit: &str| {
+        let side = if gap > limit { "over" } else { "within" };
+        format!("{side} the {limit:e} {unit} limit")
+    };
+    format!(
+        "off by {} mm, {}, and by {} rad ({}°), {}",
+        small(dt, CONFLICT_MM),
+        against(dt, CONFLICT_MM, "mm"),
+        small(da, CONFLICT_RAD),
+        deg(da.to_degrees()),
+        against(da, CONFLICT_RAD, "rad")
+    )
 }
 
 #[cfg(test)]
@@ -5640,6 +5586,71 @@ mod tests {
     use crate::FeatureKind;
     use crate::construct::DatumItem;
     use std::cell::Cell;
+
+    #[test]
+    fn round_origin_ends_ignore_reference_tessellation() {
+        use std::sync::Arc;
+        let plate = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 8.0)).unwrap();
+        let tool = solidcraft_kernel::cylinder(Vec3::new(20.0, 20.0, -1.0), Vec3::Z, 3.0, 10.0).unwrap();
+        let shape = solidcraft_kernel::boolean(&plate, &tool, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+        let wall = (0..shape.face_count()).find(|&f| solidcraft_kernel::cylinder_between_rims(&shape, f).is_some()).unwrap();
+        // The hole axis is (20, 20, z); the plate bounds its circles at z = 0 and
+        // z = 8. A pick at z = 4 ties and takes the bottom; z = 7 takes the top.
+        // These exact centres come from the planes, independently of chord tolerance.
+        for chord in [0.5, 0.01, 0.001] {
+            let b = crate::ModelBody::new("Plate".into(), shape.clone(), 1);
+            let mesh = shape.mesh(&solidcraft_kernel::MeshTolerance { chord, angle: Some(0.4) }).unwrap();
+            b.mesh_cell().upgrade().unwrap().set(Arc::new(mesh)).unwrap();
+            for (z, expected, axis) in [(4.0, Vec3::new(20.0, 20.0, 0.0), -Vec3::Z), (7.0, Vec3::new(20.0, 20.0, 8.0), Vec3::Z)] {
+                let pick = Vec3::new(23.0, 20.0, z);
+                let nf = face::NamedFace { body: &b, face: wall, point: pick, offset: IDENTITY };
+                let end = nf.round(pick).unwrap();
+                assert_eq!(end.centre, expected, "chord {chord}, pick {z}");
+                assert_eq!(end.z, axis);
+                // Named-face lookup projects onto display triangles. Even if that
+                // projection shifts axially, the saved pick must choose the end.
+                for shift in [-0.01, 0.01] {
+                    let projected = face::NamedFace { point: pick + Vec3::Z * shift, ..nf };
+                    let end = projected.round(pick).unwrap();
+                    assert_eq!(end.centre, expected, "chord {chord}, pick {z}, shift {shift}");
+                    assert_eq!(end.z, axis);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round_origin_keeps_named_end_and_axis_after_oblique_cut() {
+        let cylinder = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 3.0, 10.0).unwrap();
+        // The plane z = 7 + x leaves the bottom circle z = 0 intact and makes
+        // an elliptical top. The Z axis still passes through (0, 0, z).
+        let plane = Plane::from_normal(Vec3::new(0.0, 0.0, 7.0), Vec3::new(-1.0, 0.0, 1.0)).unwrap();
+        let shape =
+            solidcraft_kernel::trim_keep(&cylinder, &solidcraft_kernel::SplitTool::Plane(plane), solidcraft_kernel::TrimKeep::Side(Vec3::ZERO))
+                .unwrap();
+        let wall = (0..shape.face_count())
+            .find(|&f| matches!(solidcraft_kernel::face_surface(&shape, f), Some(solidcraft_kernel::FaceSurface::Cylinder { .. })))
+            .unwrap();
+        assert!(solidcraft_kernel::cylinder_between_rims(&shape, wall).is_none());
+        let bottom = (0..shape.face_count())
+            .find(|&f| matches!(solidcraft_kernel::face_surface(&shape, f), Some(solidcraft_kernel::FaceSurface::Plane { point, .. }) if point.z == 0.0))
+            .unwrap();
+        let mut st = ModelState::default();
+        st.bodies.push(crate::ModelBody::new("Cylinder".into(), shape, 1));
+        let names = crate::naming::face_names(&st.bodies[0]);
+        let doc = Document::default();
+        let pick = Vec3::new(3.0, 0.0, 8.0);
+        let end = face::named_round(&doc, &st, 0, pick, &names[wall], Some(&names[bottom])).unwrap().unwrap();
+        assert!(end.centre.dist(Vec3::ZERO) < 1e-8);
+        assert!(end.z.dist(-Vec3::Z) < 1e-8);
+        assert_eq!(face::named_end_meets(&doc, &st, 0, pick, &names[wall], &names[bottom]), Some(true));
+        // A removed name leaves selection to the existing distance fallback.
+        assert!(face::named_round(&doc, &st, 0, pick, &names[wall], Some("missing end")).unwrap().is_none());
+        let reference = XRef::Face { face: names[wall].clone(), pick: Some(pick) };
+        let direction = face::x_axis(&doc, &st, 0, Some(&reference), Vec3::new(5.0, 4.0, 2.0)).unwrap().unwrap();
+        // Projection from (5, 4, 2) onto the Z axis gives (0, 0, 2).
+        assert!(direction.dist(Vec3::new(-5.0, -4.0, 0.0)) < 1e-8);
+    }
 
     thread_local! {
         pub(super) static PLACEMENT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -6123,6 +6134,7 @@ mod tests {
                         a: crate::construct::GeoRef::Point { p: Vec3::ZERO },
                         b: crate::construct::GeoRef::Point { p: Vec3::X },
                     },
+                    reverse: false,
                 },
                 Some("Clocking"),
             )
@@ -6185,6 +6197,7 @@ mod tests {
                         a: crate::construct::GeoRef::Point { p: Vec3::ZERO },
                         b: crate::construct::GeoRef::Point { p: Vec3::X },
                     },
+                    reverse: false,
                 },
                 Some("Foreign"),
             )
@@ -6214,6 +6227,7 @@ mod tests {
                         a: crate::construct::GeoRef::Point { p: Vec3::ZERO },
                         b: crate::construct::GeoRef::Point { p: Vec3::new(0.0, 0.0, 50.0) },
                     },
+                    reverse: false,
                 },
                 Some("Spine"),
             )
@@ -6658,5 +6672,15 @@ mod tests {
             let (before, after) = (tests + copies, probes + gathered);
             println!("| {name} | {before} ({tests} + {copies}) | {after} ({probes} + {gathered}) | {:.1}x |", before as f64 / after.max(1) as f64);
         }
+    }
+
+    #[test]
+    fn keep_in_place_gap_prints_enough_decimals_to_exceed_limit() {
+        let ang = keep_in_place_gap(0.0, 1.001e-6);
+        assert!(ang.contains("1.001e-6 rad") && ang.contains("over the 1e-6 rad limit"), "{ang}");
+        let lin = keep_in_place_gap(1.001e-4, 0.0);
+        assert!(lin.contains("1.001e-4 mm") && lin.contains("over the 1e-4 mm limit"), "{lin}");
+        let five = keep_in_place_gap(0.0, 5e-6);
+        assert!(five.contains("5.00e-6 rad") && five.contains("over the 1e-6 rad limit"), "{five}");
     }
 }
